@@ -324,6 +324,12 @@ def chunk_kronlstm_bwd_dAkk(v, dr, u, bs, chunk_size, cu_seqlens=None, chunk_ind
     return dA_kk, A_vv
 
 
+@triton.jit
+def _split_rows(b, HC: tl.constexpr, BK: tl.constexpr):
+    """`[2 HC, BK]` -> its rows `[0, HC)` and `[HC, 2 HC)`."""
+    return tl.split(tl.permute(tl.reshape(b, (2, HC, BK)), (1, 2, 0)))
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
@@ -409,24 +415,51 @@ def chunk_kronlstm_bwd_kernel_intra(
         b_gqn = exp2(b_g - b_gn)
         b_dq *= b_gqn
         b_dkr *= b_gqn
-    # row side, within the sub-chunk
-    o_dA = o_c * (H * BT) + i_i * BC
-    p_kj = k + i_ti * (H * K) + o_k
-    p_gkj = gc + i_ti * (H * K) + o_k
-    for j in range(0, min(BC, T - i_ti)):
-        b_dAqk = tl.load(dA_qk + o_dA + j, mask=m_c, other=0.)
-        b_dAkk = tl.load(dA_kk + o_dA + j, mask=m_c, other=0.)
-        b_kj = tl.load(p_kj, mask=m_k, other=0.).to(tl.float32)
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0.).to(tl.float32)
-        m_i = o_i[:, None] >= j
-        b_gqk = exp2(b_g - b_gkj[None, :])
-        b_dq += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
-        b_dkr += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
-        p_kj += H * K
-        p_gkj += H * K
-    b_q = tl.load(q + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.).to(tl.float32)
-    b_k = tl.load(k + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.).to(tl.float32)
-    b_dgc = b_q * b_dq + b_k * b_dkr                        # row sides carry +
+    # row side, within the sub-chunk, on two 8-row halves: the top half takes the steps j < HC only.
+    # The masks carry the rows' validity, a runtime value, so the compiler cannot prove one all-true,
+    # drop the select and contract the update into an FMA, which would round differently
+    HC: tl.constexpr = BC // 2
+    o_h = tl.arange(0, HC)
+    o_ct, o_cb = i_ti + o_h, i_ti + HC + o_h
+    m_ct, m_cb = o_ct < T, o_cb < T
+    m_kt, m_kb = m_ct[:, None] & m_k[None, :], m_cb[:, None] & m_k[None, :]
+    b_gt = tl.load(gc + o_ct[:, None] * (H * K) + o_k[None, :], mask=m_kt, other=0.).to(tl.float32)
+    b_gb = tl.load(gc + o_cb[:, None] * (H * K) + o_k[None, :], mask=m_kb, other=0.).to(tl.float32)
+    b_qt = tl.load(q + o_ct[:, None] * (H * K) + o_k[None, :], mask=m_kt, other=0.).to(tl.float32)
+    b_qb = tl.load(q + o_cb[:, None] * (H * K) + o_k[None, :], mask=m_kb, other=0.).to(tl.float32)
+    b_kt = tl.load(k + o_ct[:, None] * (H * K) + o_k[None, :], mask=m_kt, other=0.).to(tl.float32)
+    b_kb = tl.load(k + o_cb[:, None] * (H * K) + o_k[None, :], mask=m_kb, other=0.).to(tl.float32)
+    b_dq_t, b_dq_b = _split_rows(b_dq, HC, BK)
+    b_dkr_t, b_dkr_b = _split_rows(b_dkr, HC, BK)
+    o_dAt, o_dAb = o_ct * (H * BT) + i_i * BC, o_cb * (H * BT) + i_i * BC
+    n_j = min(BC, T - i_ti)
+    for j in range(0, min(HC, n_j)):
+        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_dAqk = tl.load(dA_qk + o_dAt + j, mask=m_ct, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dAt + j, mask=m_ct, other=0.)
+        m_i = (o_h[:, None] >= j) & m_ct[:, None]
+        b_gqk = exp2(b_gt - b_gkj[None, :])
+        b_dq_t += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_dkr_t += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_dAqk = tl.load(dA_qk + o_dAb + j, mask=m_cb, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dAb + j, mask=m_cb, other=0.)
+        m_i = ((HC + o_h)[:, None] >= j) & m_cb[:, None]
+        b_gqk = exp2(b_gb - b_gkj[None, :])
+        b_dq_b += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_dkr_b += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+    for j in range(HC, n_j):
+        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_dAqk = tl.load(dA_qk + o_dAb + j, mask=m_cb, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dAb + j, mask=m_cb, other=0.)
+        m_i = ((HC + o_h)[:, None] >= j) & m_cb[:, None]
+        b_gqk = exp2(b_gb - b_gkj[None, :])
+        b_dq_b += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_dkr_b += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+    # row sides carry +
+    b_dgc_t = b_qt * b_dq_t + b_kt * b_dkr_t
+    b_dgc_b = b_qb * b_dq_b + b_kb * b_dkr_b
 
     # column side, later sub-chunks
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
@@ -447,28 +480,42 @@ def chunk_kronlstm_bwd_kernel_intra(
             b_dkt += tl.dot(b_dAqk, b_qj * b_gkn)
             b_dkt += tl.dot(b_dAkk, b_kj * b_gkn)
         b_dkt *= exp2(b_gn - b_g)
-    # column side, within the sub-chunk
-    o_dA = i_ti * (H * BT) + i_i * BC + o_i
-    p_qj = q + i_ti * (H * K) + o_k
-    p_kj = k + i_ti * (H * K) + o_k
-    p_gkj = gc + i_ti * (H * K) + o_k
-    for j in range(0, min(BC, T - i_ti)):
-        b_dAqk = tl.load(dA_qk + o_dA + j * (H * BT), mask=m_c, other=0.)
-        b_dAkk = tl.load(dA_kk + o_dA + j * (H * BT), mask=m_c, other=0.)
-        b_qj = tl.load(p_qj, mask=m_k, other=0.).to(tl.float32)
-        b_kj = tl.load(p_kj, mask=m_k, other=0.).to(tl.float32)
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0.).to(tl.float32)
-        m_i = o_i[:, None] <= j
-        b_gkq = exp2(b_gkj[None, :] - b_g)
-        b_dkt += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
-        p_qj += H * K
-        p_kj += H * K
-        p_gkj += H * K
-    b_dgc -= b_k * b_dkt                                    # column sides carry -
+    # column side, within the sub-chunk, on the halves: the bottom half takes the steps j >= HC only
+    b_dkt_t, b_dkt_b = _split_rows(b_dkt, HC, BK)
+    o_dA = i_ti * (H * BT) + i_i * BC
+    for j in range(0, min(HC, n_j)):
+        b_qj = tl.load(q + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_dAqk = tl.load(dA_qk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
+        m_i = (o_h[:, None] <= j) & m_ct[:, None]
+        b_gkq = exp2(b_gkj[None, :] - b_gt)
+        b_dkt_t += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
+    for j in range(HC, n_j):
+        b_qj = tl.load(q + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_dAqk = tl.load(dA_qk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
+        m_i = (o_h[:, None] <= j) & m_ct[:, None]
+        b_gkq = exp2(b_gkj[None, :] - b_gt)
+        b_dkt_t += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
+        b_dAqk = tl.load(dA_qk + o_dA + HC + o_h + j * (H * BT), mask=m_cb, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dA + HC + o_h + j * (H * BT), mask=m_cb, other=0.)
+        m_i = ((HC + o_h)[:, None] <= j) & m_cb[:, None]
+        b_gkq = exp2(b_gkj[None, :] - b_gb)
+        b_dkt_b += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
+    # column sides carry -
+    b_dgc_t -= b_kt * b_dkt_t
+    b_dgc_b -= b_kb * b_dkt_b
 
-    tl.store(dq_g + o_c[:, None] * (H * K) + o_k[None, :], b_dq, mask=m_kc)
-    tl.store(dk_g + o_c[:, None] * (H * K) + o_k[None, :], b_dkr + b_dkt, mask=m_kc)
-    tl.store(dgc_g + o_c[:, None] * (H * K) + o_k[None, :], b_dgc, mask=m_kc)
+    tl.store(dq_g + o_ct[:, None] * (H * K) + o_k[None, :], b_dq_t, mask=m_kt)
+    tl.store(dq_g + o_cb[:, None] * (H * K) + o_k[None, :], b_dq_b, mask=m_kb)
+    tl.store(dk_g + o_ct[:, None] * (H * K) + o_k[None, :], b_dkr_t + b_dkt_t, mask=m_kt)
+    tl.store(dk_g + o_cb[:, None] * (H * K) + o_k[None, :], b_dkr_b + b_dkt_b, mask=m_kb)
+    tl.store(dgc_g + o_ct[:, None] * (H * K) + o_k[None, :], b_dgc_t, mask=m_kt)
+    tl.store(dgc_g + o_cb[:, None] * (H * K) + o_k[None, :], b_dgc_b, mask=m_kb)
 
 
 def chunk_kronlstm_bwd_intra(q, k, gc, dA_qk, dA_kk, chunk_size, cu_seqlens=None, chunk_indices=None):
