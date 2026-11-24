@@ -292,16 +292,24 @@ def chunk_kronlstm_fwd_kernel_intra_diag(
     b_q = tl.load(q + off, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
     b_k = tl.load(k + off, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
     b_g = tl.load(gc + off, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
-    for j in range(i_ts, min(T, i_ts + BC)):
+    # the causal entries j <= t, one column per step
+    for j in range(i_ts, i_t + 1):
         offj = j * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
         b_kj = tl.load(k + offj, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
         b_gj = tl.load(gc + offj, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
-        # 2^(gc_t - gc_j) <= 1 for j <= t; for j > t the exponent is clamped, so no Inf meets the zero (Inf * 0 is NaN)
+        # 2^(gc_t - gc_j) <= 1 for j <= t, and the clamp keeps it so
         b_kgj = tl.where(m_k[None, :], b_kj * exp2(tl.minimum(b_g - b_gj, 0.)), 0.)
-        b_Aqk = tl.where(j <= i_t, tl.sum(b_q * b_kgj, 1) * scale, 0.)
+        b_Aqk = tl.sum(b_q * b_kgj, 1) * scale
         b_Akk = tl.where(j < i_t, tl.sum(b_k * b_kgj, 1), 0.)
         tl.store(A_qk + i_t * H * BT + (i_hg * BH + o_h) * BT + j % BT, b_Aqk, mask=m_h)
         tl.store(A_kk + i_t * H * BT + (i_hg * BH + o_h) * BT + j % BT, b_Akk, mask=m_h)
+    # the entries above the diagonal, up to the sequence's end, in one store
+    o_c = i_ts + tl.arange(0, BC)
+    m_z = m_h[:, None] & ((o_c > i_t) & (o_c < T))[None, :]
+    off_z = i_t * H * BT + (i_hg * BH + o_h)[:, None] * BT + (o_c % BT)[None, :]
+    b_z = tl.zeros([BH, BC], dtype=tl.float32)
+    tl.store(A_qk + off_z, b_z, mask=m_z)
+    tl.store(A_kk + off_z, b_z, mask=m_z)
 
 
 @triton.heuristics({
