@@ -146,8 +146,8 @@ Forward (`chunk_fwd.py`):
 | Stage                       | Kernel                                  | Produces                                                                  |
 | --------------------------- | --------------------------------------- | ------------------------------------------------------------------------- |
 | gate cumsum                 | `chunk_local_cumsum` (`fla.ops.utils`)  | log2 cumulative gate                                                      |
-| diagonal Gram blocks        | `chunk_kronlstm_fwd_kernel_intra_diag`  | the $16\times16$ diagonal blocks of $\mathbf{A}^{qk}$, $\mathbf{A}^{kk}$  |
-| off-diagonal blocks, solve  | `chunk_kronlstm_fwd_kernel_inter`       | the other blocks, $\boldsymbol{\beta}^*$, $\mathbf{w}\odot\boldsymbol{\tau}$, $(\mathbf{I}+\mathbf{T})^{-1}$, the decay-scaled keys |
+| diagonal Gram blocks        | `chunk_kronlstm_fwd_kernel_intra_diag`  | the $16\times16$ diagonal blocks of $\mathbf{A}^{qk}$, $\mathbf{A}^{kk}$, the decay-scaled keys |
+| off-diagonal blocks, solve  | `chunk_kronlstm_fwd_kernel_inter`       | the other blocks, $\boldsymbol{\beta}^*$, $\mathbf{w}\odot\boldsymbol{\tau}$, $(\mathbf{I}+\mathbf{T})^{-1}$ |
 | scan over chunks            | `chunk_kronlstm_fwd_kernel_h`           | chunk states $\mathbf{h}$, $\mathbf{u}\odot\mathbf{V}$, $\mathbf{u}$      |
 | read-out                    | `chunk_gla_fwd_o_gk` (`fla.ops.gla`)    | $\mathbf{o}$                                                              |
 
