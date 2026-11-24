@@ -600,17 +600,6 @@ def _chunk_kronlstm_bwd_kernel_local(
     b_dr = tl.load(dr + row, mask=m_t, other=0.).to(tl.float32)
     b_dp = -b_bs * b_dr                                          # the score's cotangent
 
-    # through the solve: dT = -(dr (x) u) on the strict lower triangle
-    off_A = row[:, None] * BT + o_j[None, :]
-    m_s = (o_j[:, None] > o_j[None, :]) & m_t[:, None]
-    b_Akk = tl.where(m_s, tl.load(A_kk + off_A, mask=m_t[:, None], other=0.), 0.)
-    b_Avv = tl.load(A_vv + off_A, mask=m_t[:, None], other=0.)
-    b_vn = tl.sum(tl.where(o_j[:, None] == o_j[None, :], b_Avv, 0.), 1)          # v_t . v_t
-    b_dT = tl.where(m_s, -(b_dr[:, None] * b_u[None, :]), 0.)
-    b_dbs = tl.sum(b_dT * b_Akk * b_Avv, 1)                                        # dbeta*, part 1
-    b_dAvv = b_dT * b_bs[:, None] * b_Akk
-    b_sym = b_dAvv + tl.trans(b_dAvv)                                              # dv takes (dA_vv + dA_vv^T) V
-
     # pass 1 over the state: K blocks outside, V blocks inside
     b_p = tl.zeros([BT], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
@@ -663,6 +652,18 @@ def _chunk_kronlstm_bwd_kernel_local(
         tl.store(dq + off_k, b_dq.to(dq.dtype.element_ty), mask=m_kk)
         tl.store(dk + off_k, b_dk.to(dk.dtype.element_ty), mask=m_kk)
         tl.store(dgc + off_k, b_dgc, mask=m_kk)
+
+    # through the solve: dT = -(dr (x) u) on the strict lower triangle.
+    # After pass 1, which does not read it: placed before, the kernel spills about three times as much
+    off_A = row[:, None] * BT + o_j[None, :]
+    m_s = (o_j[:, None] > o_j[None, :]) & m_t[:, None]
+    b_Akk = tl.where(m_s, tl.load(A_kk + off_A, mask=m_t[:, None], other=0.), 0.)
+    b_Avv = tl.load(A_vv + off_A, mask=m_t[:, None], other=0.)
+    b_vn = tl.sum(tl.where(o_j[:, None] == o_j[None, :], b_Avv, 0.), 1)          # v_t . v_t
+    b_dT = tl.where(m_s, -(b_dr[:, None] * b_u[None, :]), 0.)
+    b_dbs = tl.sum(b_dT * b_Akk * b_Avv, 1)                                        # dbeta*, part 1
+    b_dAvv = b_dT * b_bs[:, None] * b_Akk
+    b_sym = b_dAvv + tl.trans(b_dAvv)                                              # dv takes (dA_vv + dA_vv^T) V
 
     # the row scalars: r = pay - beta* p took the solve's cotangent
     b_dbs -= b_dr * b_p
