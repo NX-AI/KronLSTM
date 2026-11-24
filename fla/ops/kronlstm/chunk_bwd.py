@@ -365,7 +365,7 @@ def chunk_kronlstm_bwd_kernel_intra(
     with gn = gc on the sub-chunk's first row.
     Column side: `2^(gn' - gc_i) sum_j dA[j, i]^T (x_j 2^(gc_j - gn'))`, with gn' = gc on its last row,
     x = q for dA_qk and x = k for dA_kk.
-    Within the sub-chunk both sides loop over its rows, and every exponent is <= 0.
+    Within the sub-chunk one loop over its rows serves both sides, and every exponent is <= 0.
     """
     i_kc, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -415,9 +415,10 @@ def chunk_kronlstm_bwd_kernel_intra(
         b_gqn = exp2(b_g - b_gn)
         b_dq *= b_gqn
         b_dkr *= b_gqn
-    # row side, within the sub-chunk, on two 8-row halves: the top half takes the steps j < HC only.
-    # The masks carry the rows' validity, a runtime value, so the compiler cannot prove one all-true,
-    # drop the select and contract the update into an FMA, which would round differently
+    # within the sub-chunk, step j's tile 2^(gc_i - gc_j) serves both sides: the rank-1 update of rows i >= j,
+    # and summed over those rows, row j of the column side; on two 8-row halves, so the steps j >= HC skip the top one.
+    # The masks carry the rows' validity, a runtime value, so the compiler cannot prove one all-true and contract
+    # the update into an FMA, and rows past T, whose 2^(0 - gc_j) may overflow, stay out of the column sum
     HC: tl.constexpr = BC // 2
     o_h = tl.arange(0, HC)
     o_ct, o_cb = i_ti + o_h, i_ti + HC + o_h
@@ -433,6 +434,8 @@ def chunk_kronlstm_bwd_kernel_intra(
     b_dkr_t, b_dkr_b = _split_rows(b_dkr, HC, BK)
     o_dAt, o_dAb = o_ct * (H * BT) + i_i * BC, o_cb * (H * BT) + i_i * BC
     n_j = min(BC, T - i_ti)
+    b_dktd_t = tl.zeros([HC, BK], dtype=tl.float32)
+    b_dktd_b = tl.zeros([HC, BK], dtype=tl.float32)
     for j in range(0, min(HC, n_j)):
         b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
         b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
@@ -442,12 +445,15 @@ def chunk_kronlstm_bwd_kernel_intra(
         b_gqk = exp2(b_gt - b_gkj[None, :])
         b_dq_t += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
         b_dkr_t += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_col = tl.sum(tl.where(m_i, (b_dAqk[:, None] * b_qt + b_dAkk[:, None] * b_kt) * b_gqk, 0.), 0)
         b_dAqk = tl.load(dA_qk + o_dAb + j, mask=m_cb, other=0.)
         b_dAkk = tl.load(dA_kk + o_dAb + j, mask=m_cb, other=0.)
         m_i = ((HC + o_h)[:, None] >= j) & m_cb[:, None]
         b_gqk = exp2(b_gb - b_gkj[None, :])
         b_dq_b += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
         b_dkr_b += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_col += tl.sum(tl.where(m_i, (b_dAqk[:, None] * b_qb + b_dAkk[:, None] * b_kb) * b_gqk, 0.), 0)
+        b_dktd_t = tl.where((o_h == j)[:, None], b_col[None, :], b_dktd_t)
     for j in range(HC, n_j):
         b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
         b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
@@ -457,6 +463,8 @@ def chunk_kronlstm_bwd_kernel_intra(
         b_gqk = exp2(b_gb - b_gkj[None, :])
         b_dq_b += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
         b_dkr_b += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_col = tl.sum(tl.where(m_i, (b_dAqk[:, None] * b_qb + b_dAkk[:, None] * b_kb) * b_gqk, 0.), 0)
+        b_dktd_b = tl.where((HC + o_h == j)[:, None], b_col[None, :], b_dktd_b)
     # row sides carry +
     b_dgc_t = b_qt * b_dq_t + b_kt * b_dkr_t
     b_dgc_b = b_qb * b_dq_b + b_kb * b_dkr_b
@@ -480,32 +488,9 @@ def chunk_kronlstm_bwd_kernel_intra(
             b_dkt += tl.dot(b_dAqk, b_qj * b_gkn)
             b_dkt += tl.dot(b_dAkk, b_kj * b_gkn)
         b_dkt *= exp2(b_gn - b_g)
-    # column side, within the sub-chunk, on the halves: the bottom half takes the steps j >= HC only
     b_dkt_t, b_dkt_b = _split_rows(b_dkt, HC, BK)
-    o_dA = i_ti * (H * BT) + i_i * BC
-    for j in range(0, min(HC, n_j)):
-        b_qj = tl.load(q + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
-        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
-        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
-        b_dAqk = tl.load(dA_qk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
-        b_dAkk = tl.load(dA_kk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
-        m_i = (o_h[:, None] <= j) & m_ct[:, None]
-        b_gkq = exp2(b_gkj[None, :] - b_gt)
-        b_dkt_t += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
-    for j in range(HC, n_j):
-        b_qj = tl.load(q + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
-        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
-        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
-        b_dAqk = tl.load(dA_qk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
-        b_dAkk = tl.load(dA_kk + o_dA + o_h + j * (H * BT), mask=m_ct, other=0.)
-        m_i = (o_h[:, None] <= j) & m_ct[:, None]
-        b_gkq = exp2(b_gkj[None, :] - b_gt)
-        b_dkt_t += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
-        b_dAqk = tl.load(dA_qk + o_dA + HC + o_h + j * (H * BT), mask=m_cb, other=0.)
-        b_dAkk = tl.load(dA_kk + o_dA + HC + o_h + j * (H * BT), mask=m_cb, other=0.)
-        m_i = ((HC + o_h)[:, None] <= j) & m_cb[:, None]
-        b_gkq = exp2(b_gkj[None, :] - b_gb)
-        b_dkt_b += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
+    b_dkt_t += b_dktd_t
+    b_dkt_b += b_dktd_b
     # column sides carry -
     b_dgc_t -= b_kt * b_dkt_t
     b_dgc_b -= b_kb * b_dkt_b
