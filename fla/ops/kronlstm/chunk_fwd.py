@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
@@ -200,6 +201,7 @@ def chunk_kronlstm_fwd_kernel_h(
             tl.store(ht + o_k4[:, None] * V + o_v[None, :], b_h4.to(ht.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
 
 
+@dispatch('kronlstm')
 def chunk_kronlstm_fwd_h(k_up, k_tail, v, gc, Tinv, bs, pay, initial_state, output_final_state, chunk_size,
                          cu_seqlens=None, chunk_indices=None, chunk_offsets=None):
     B, T, H, K = k_up.shape
