@@ -5,9 +5,10 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""The TileLang scans behind `chunk_kronlstm` (`fla/ops/kronlstm/backends/tilelang`): the verifier's decisions, and
-the routed op against the Triton path (bitwise, with the Triton scans on a pipelined config) and the float64 reference,
-dense and packed, with the states' gradients."""
+"""The TileLang scans behind `chunk_kronlstm` (`fla/ops/kronlstm/backends/tilelang`): the verifier's decisions, the
+unsplit routed op against the Triton path (bitwise, with the Triton scans on a pipelined config) and the float64
+reference, and the V split (`pick_nv`): deterministic, with the unsplit scans' error against float64, dense and packed,
+with the states' gradients."""
 
 import os
 from contextlib import contextmanager
@@ -20,7 +21,7 @@ import triton
 from triton.runtime.autotuner import Autotuner
 
 from fla.ops.kronlstm import chunk_kronlstm, naive_chunk_kronlstm
-from fla.ops.kronlstm.backends.tilelang import KronLSTMTileLangBackend
+from fla.ops.kronlstm.backends.tilelang import KronLSTMTileLangBackend, pick_nv
 from fla.utils import IS_NVIDIA, device
 
 _ROUTED = KronLSTMTileLangBackend.is_available() and os.environ.get('FLA_DISABLE_BACKEND_DISPATCH') != '1' \
@@ -113,7 +114,7 @@ NAMES = ['o', 'S', 'dq', 'dk', 'dv', 'dbeta', 'dg', 'dct', 'dS0']
 @requires_route
 @pytest.mark.parametrize('packing', ['dense', 'dense-padded', 'varlen'])
 def test_routed_op_matches_triton_bitwise(packing):
-    """Dispatch on and off: the TileLang scans run, and the op's output, final state and gradients are bitwise
+    """Dispatch on and off: the unsplit TileLang scans run, and the op's output, final state and gradients are bitwise
     the Triton path's; both sit where the float64 chunk reference puts them."""
     if packing == 'varlen':
         cu = torch.tensor([0, 100, 740, 804, 805, 1536], dtype=torch.int32, device=device)
@@ -124,7 +125,8 @@ def test_routed_op_matches_triton_bitwise(packing):
     fwd_tl, bwd_tl = tl_scan.chunk_kronlstm_fwd_h_tilelang, tl_scan.chunk_kronlstm_bwd_dhu_tilelang
     with triton_scans_pipelined():
         with mock.patch.object(tl_scan, 'chunk_kronlstm_fwd_h_tilelang', wraps=fwd_tl) as fwd, \
-                mock.patch.object(tl_scan, 'chunk_kronlstm_bwd_dhu_tilelang', wraps=bwd_tl) as bwd:
+                mock.patch.object(tl_scan, 'chunk_kronlstm_bwd_dhu_tilelang', wraps=bwd_tl) as bwd, \
+                mock.patch.dict(os.environ, {'FLA_KRONLSTM_VSPLIT': '0'}):
             routed = run(x, torch.bfloat16, cu)
             calls = [fwd.call_count, bwd.call_count]
         with mock.patch.dict(os.environ, {'FLA_TILELANG': '0'}):
@@ -147,3 +149,48 @@ def test_other_inputs_stay_on_triton():
         chunk_kronlstm(q, k, v, x['g'][..., :64].float(), x['beta'].bfloat16(), target_gate=x['ct'].float(),
                        decouple_erase=True)
     assert fwd.call_count == 0
+
+
+def test_pick_nv():
+    """`FLA_KRONLSTM_VSPLIT` 0 / 1 keeps the unsplit scans and 2 / 4 force a split (if the tiles are 32, 64 or 128
+    wide); unset, an H100 SXM splits as far as all clusters are co-resident (4 up to 30 pairs, 2 up to 66)."""
+    with mock.patch.dict(os.environ, {'FLA_KRONLSTM_VSPLIT': '0'}):
+        assert pick_nv(1, 128, device) == 1
+    with mock.patch.dict(os.environ, {'FLA_KRONLSTM_VSPLIT': '4'}):
+        assert pick_nv(1000, 128, device) == 4
+        assert pick_nv(1, 64, device) == 1
+    with mock.patch.dict(os.environ, {'FLA_KRONLSTM_VSPLIT': '2'}):
+        assert pick_nv(1000, 64, device) == 2
+    env = {k: v for k, v in os.environ.items() if k != 'FLA_KRONLSTM_VSPLIT'}
+    with mock.patch.dict(os.environ, env, clear=True):
+        props = torch.cuda.get_device_properties(0)
+        if (props.major, props.minor, props.multi_processor_count) == (9, 0, 132):
+            assert [pick_nv(n, 128, device) for n in (16, 30, 31, 66, 67)] == [4, 4, 2, 2, 1]
+        else:
+            assert pick_nv(1, 128, device) == 1
+
+
+@requires_route
+@pytest.mark.parametrize('nv', ['2', '4'])
+@pytest.mark.parametrize('packing', ['dense', 'dense-padded', 'varlen'])
+def test_split_op_matches_float64(nv, packing):
+    """The V-split scans (forced NV): two runs bitwise equal, rounding-level away from the unsplit scans, and every
+    output and gradient as close to the float64 chunk reference as the unsplit scans' (within 2%)."""
+    if packing == 'varlen':
+        cu = torch.tensor([0, 100, 740, 804, 805, 1536], dtype=torch.int32, device=device)
+        x = inputs(1, 1536, 3, seed=1, N=5)
+    else:
+        cu, x = None, inputs(2, 1024 if packing == 'dense' else 1000, 3, seed=2)
+    from fla.ops.kronlstm.backends.tilelang import scan as tl_scan
+    with mock.patch.object(tl_scan, 'chunk_kronlstm_fwd_h_tilelang', wraps=tl_scan.chunk_kronlstm_fwd_h_tilelang) as fwd, \
+            mock.patch.dict(os.environ, {'FLA_KRONLSTM_VSPLIT': nv}):
+        split = run(x, torch.bfloat16, cu)
+        again = run(x, torch.bfloat16, cu)
+    assert fwd.call_count == 2
+    with mock.patch.dict(os.environ, {'FLA_KRONLSTM_VSPLIT': '0'}):
+        unsplit = run(x, torch.bfloat16, cu)
+    ref = gold(x, torch.bfloat16, cu)
+    for n, a, b, c, g in zip(NAMES, split, again, unsplit, ref):
+        assert torch.equal(bits(a), bits(b)), f'{n}: two split runs differ in {int((a != b).sum())} elements'
+        assert rel(a, c) < 1e-3, f'{n}: split vs unsplit {rel(a, c):.2e}'
+        assert rel(a, g) <= 1.02 * rel(c, g) + 1e-7, f'{n}: {rel(a, g):.3e} against float64, unsplit {rel(c, g):.3e}'

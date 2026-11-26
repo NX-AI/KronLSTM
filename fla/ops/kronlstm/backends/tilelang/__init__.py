@@ -5,18 +5,48 @@
 # For a list of all contributors, visit:
 #   https://github.com/fla-org/flash-linear-attention/graphs/contributors
 
-"""TileLang backend for the KronLSTM scans (`scan.py`): `chunk_kronlstm_fwd_h` and `chunk_kronlstm_bwd_dhu`."""
+"""TileLang backend for the KronLSTM scans (`scan.py`): `chunk_kronlstm_fwd_h` and `chunk_kronlstm_bwd_dhu`, split
+over V into clusters where few (sequence, head) pairs leave SMs idle (`pick_nv`)."""
 
 from __future__ import annotations
+
+import os
 
 import torch
 
 from fla.backends import TileLangBackend, register
 from fla.utils import get_device_smem_optin
 
-# one program per (sequence, head): 8 warps (TileLang adds its TMA producer warpgroup), two pipeline stages
+# one program per (sequence, head) and V tile: 8 warps (TileLang adds its TMA producer warpgroup), two pipeline stages
 THREADS = 256
 NUM_STAGES = 2
+
+# Thread-block clusters of 2 / 4 programs that are co-resident at one program per SM (cudaOccupancyMaxActiveClusters),
+# by the SM count of a compute capability 9.0 device. A split whose clusters do not all fit runs them in waves, so it
+# is only taken where they do; other devices keep the unsplit scans.
+_MAX_CLUSTERS = {132: {2: 66, 4: 30}}
+
+
+def pick_nv(n_progs: int, V: int, device) -> int:
+    """V tiles per (sequence, head) for `n_progs` (sequence, head) pairs: the largest NV in (4, 2) whose clusters are
+    all co-resident, else 1. `FLA_KRONLSTM_VSPLIT=0` (or `1`) keeps the unsplit scans; `2` / `4` force that split."""
+    env = os.environ.get('FLA_KRONLSTM_VSPLIT', 'auto')
+
+    def fits(nv: int) -> bool:
+        return V % nv == 0 and V // nv in (32, 64, 128)
+
+    if env in ('0', '1'):
+        return 1
+    if env in ('2', '4'):
+        return int(env) if fits(int(env)) else 1
+    props = torch.cuda.get_device_properties(device)
+    table = _MAX_CLUSTERS.get(props.multi_processor_count) if (props.major, props.minor) == (9, 0) else None
+    if table is None:
+        return 1
+    for nv in (4, 2):
+        if fits(nv) and n_progs <= table[nv]:
+            return nv
+    return 1
 
 
 def scan_smem_bytes(K: int, V: int, BT: int) -> int:
@@ -72,4 +102,4 @@ class KronLSTMTileLangBackend(TileLangBackend):
                                                chunk_offsets=chunk_offsets)
 
 
-__all__ = ['NUM_STAGES', 'THREADS', 'KronLSTMTileLangBackend', 'scan_smem_bytes']
+__all__ = ['NUM_STAGES', 'THREADS', 'KronLSTMTileLangBackend', 'pick_nv', 'scan_smem_bytes']
