@@ -205,6 +205,41 @@ def test_chunk_backward_is_bitwise_repeatable():
             assert torch.equal(g_new[name], g_base[name]), name
 
 
+@pytest.mark.parametrize('dtype', list(DTYPES))
+def test_chunk_recompute_intra_is_bitwise(dtype, monkeypatch):
+    """`FLA_KRONLSTM_RECOMPUTE_INTRA=1` reruns the forward's intra-chunk stage in the backward: the same results, bitwise."""
+    x = gen(*CHUNK_MAIN)
+    (g_base, o_base, S_base) = run_grads(chunk_kronlstm, x, DTYPES[dtype], 'vector', 'E')
+    monkeypatch.setenv('FLA_KRONLSTM_RECOMPUTE_INTRA', '1')
+    (g_new, o_new, S_new) = run_grads(chunk_kronlstm, x, DTYPES[dtype], 'vector', 'E')
+    assert torch.equal(o_base, o_new) and torch.equal(S_base, S_new)
+    for name in g_base:
+        assert torch.equal(g_base[name], g_new[name]), name
+
+
+@pytest.mark.parametrize('recompute', [False, True], ids=['default', 'recompute_intra'])
+def test_chunk_saved_set(recompute, monkeypatch):
+    """Per token, the forward keeps q, k, v, the gate cumsum, both Grams and the inverse (not the last three under
+    `FLA_KRONLSTM_RECOMPUTE_INTRA=1`); the decayed keys and `u * v` are rebuilt in the backward."""
+    if recompute:
+        monkeypatch.setenv('FLA_KRONLSTM_RECOMPUTE_INTRA', '1')
+    B, T, H, K, V = 2, 256, 2, 128, 64
+    x = gen(B, T, H, K, V)
+    q, k, v = (x[n].to(torch.bfloat16).requires_grad_(True) for n in ('q', 'k', 'v'))
+    o, _ = chunk_kronlstm(q, k, v, x['gv'].float(), x['beta'].to(torch.bfloat16), **rule_kwargs(x, 'E', torch.bfloat16))
+    node, stack = None, [o.grad_fn]
+    while node is None and stack:
+        n = stack.pop()
+        node = n if type(n).__name__ == 'ChunkKronLSTMFunctionBackward' else None
+        stack += [f for f, _ in n.next_functions if f is not None]
+    per_token = sorted((t.shape[-1], str(t.dtype)) for t in node.saved_tensors
+                       if t is not None and t.dim() == 4 and tuple(t.shape[:3]) == (B, T, H))
+    # q and k, v, the gate cumsum (fp32), and A_qk, A_kk, Tinv ([.., 64] fp32)
+    expected = [(K, 'torch.bfloat16')] * 2 + [(V, 'torch.bfloat16'), (K, 'torch.float32')]
+    expected += [] if recompute else [(64, 'torch.float32')] * 3
+    assert per_token == sorted(expected)
+
+
 # variable-length inputs: N sequences packed along T with B = 1 and `cu_seqlens`;
 # the references are dense runs of each sequence on its own.
 # Sequences of any length, an empty one, K < 64 and four key blocks (K = 256), on the shapes of `test_chunk`
@@ -310,6 +345,7 @@ AUTOTUNERS = {
     'fwd_h': _autotuner(chunk_fwd.chunk_kronlstm_fwd_kernel_h),
     'fwd_intra_diag': _autotuner(chunk_fwd.chunk_kronlstm_fwd_kernel_intra_diag),
     'fwd_inter': _autotuner(chunk_fwd.chunk_kronlstm_fwd_kernel_inter),
+    'fwd_decayed_keys': _autotuner(chunk_fwd.chunk_kronlstm_fwd_kernel_decayed_keys),
     'bwd_dhu': _autotuner(chunk_bwd.chunk_kronlstm_bwd_kernel_dhu),
     'bwd_intra': _autotuner(chunk_bwd.chunk_kronlstm_bwd_kernel_intra),
     'bwd_local': _autotuner(chunk_bwd.chunk_kronlstm_bwd_kernel_local),

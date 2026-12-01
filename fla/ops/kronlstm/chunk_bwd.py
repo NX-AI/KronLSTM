@@ -22,6 +22,7 @@ import triton.language as tl
 
 from fla.backends import dispatch
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
+from fla.ops.kronlstm.chunk_fwd import chunk_kronlstm_decayed_keys, chunk_kronlstm_fwd_intra, chunk_kronlstm_rowscale
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
@@ -752,10 +753,13 @@ def chunk_kronlstm_bwd_local(q, k, v, v_new, do, dv_new, gc, beta, target_gate, 
     return dq, dk, dv, dbeta, dct, dgc
 
 
-def chunk_kronlstm_bwd(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h, v_new,
-                       q_up, k_up, k_tail, has_h0, do, dht, scale, beta_max_scaler, decouple_erase,
-                       chunk_size, need_dg=True, cu_seqlens=None, chunk_indices=None, chunk_offsets=None):
+def chunk_kronlstm_bwd(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h, has_h0, do, dht, scale,
+                       beta_max_scaler, decouple_erase, chunk_size, need_dg=True, cu_seqlens=None, chunk_indices=None,
+                       chunk_offsets=None):
     """The backward on tensors padded to a multiple of `chunk_size`, or packed by `cu_seqlens`, with `g` at rank 4.
+
+    `u * v` and the decayed keys are rebuilt here, bitwise the forward's, and the keys are freed after the reverse scan.
+    With `A_kk`, `A_qk` and `Tinv` given as `None`, the forward's intra-chunk stage runs again to rebuild them.
 
     Returns `(dq, dk, dv, dbeta, dg, dct, dh0)`, each in its input's dtype.
     `dg` is `[B, T, H, K]` fp32, or `None` when `need_dg` is `False`;
@@ -767,11 +771,23 @@ def chunk_kronlstm_bwd(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, 
             chunk_indices = prepare_chunk_indices(cu_seqlens, C)
         if chunk_offsets is None:
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, C)
+    k_up = k_tail = None
+    if A_kk is None:
+        A_qk, A_kk, Tinv, k_up, k_tail, _, _ = chunk_kronlstm_fwd_intra(
+            q, k, v, gc, beta, target_gate, scale, beta_max_scaler, decouple_erase, C,
+            cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    v_new = chunk_kronlstm_rowscale(v, u)
     dA_qk, dv_intra = chunk_kda_bwd_dAv(q=q, k=k, v=v_new, do=do, A=A_qk, scale=scale, chunk_size=C,
                                         cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    del A_qk
+    if k_up is None:
+        q_up, k_up, k_tail = chunk_kronlstm_decayed_keys(q, k, gc, C, cu_seqlens=cu_seqlens)
+    else:
+        q_up, _, _ = chunk_kronlstm_decayed_keys(q, k, gc, C, keys=False, cu_seqlens=cu_seqlens)
     dh, dh0, dv_new, dr = chunk_kronlstm_bwd_dhu(q_up, k_up, k_tail, v, gc, Tinv, bs, do, dv_intra,
                                                  dht, has_h0, scale, C, cu_seqlens=cu_seqlens,
                                                  chunk_indices=chunk_indices, chunk_offsets=chunk_offsets)
+    del q_up, k_up, k_tail, Tinv
     dA_kk, A_vv = chunk_kronlstm_bwd_dAkk(v, dr, u, bs, C, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     dq_g, dk_g, dgc_g = chunk_kronlstm_bwd_intra(q, k, gc, dA_qk, dA_kk, C, cu_seqlens=cu_seqlens,
                                                  chunk_indices=chunk_indices)
