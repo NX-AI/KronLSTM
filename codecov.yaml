@@ -1,0 +1,20 @@
+# Codecov configuration
+# Documentation: https://docs.codecov.com/docs/codecovyml-reference
+
+codecov:
+  require_ci_to_pass: true
+
+coverage:
+  precision: 2
+  round: down
+  range: "70...100"
+
+  # Report only: Codecov never adds a status check to the PR.
+  status:
+    project: off
+    patch: off
+
+comment:
+  layout: "reach, diff, files"
+  behavior: default
+  require_changes: false

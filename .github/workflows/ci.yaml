@@ -25,8 +25,8 @@ jobs:
       - run: pre-commit run --all-files --show-diff-on-failure
 
   tests-cpu:
-    # GitHub-hosted runners have no GPU: the Triton kernel tests skip themselves,
-    # so this job covers imports, the public API and the KronLSTM layer and model code paths that run on CPU.
+    # GitHub-hosted runners have no GPU: the Triton kernel tests skip themselves, so this job covers
+    # imports, the public API and every KronLSTM test that runs on CPU (any tests/*/test_*kronlstm*.py).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,9 +36,14 @@ jobs:
       - name: Install
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install triton -e ".[test]"
+          pip install triton pytest-cov -e ".[test]"
       - name: Test
         run: |
-          python -m pytest -q -rs \
-            tests/utils/test_import.py tests/test_public_api.py \
-            tests/ops/test_kronlstm.py tests/layers/test_kronlstm_layer.py tests/models/test_modeling_kronlstm.py
+          python -m pytest -q -rs --cov --cov-report=xml \
+            tests/utils/test_import.py tests/test_public_api.py tests/*/test_*kronlstm*.py
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage.xml
+          fail_ci_if_error: false
