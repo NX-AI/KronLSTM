@@ -58,7 +58,6 @@ pythonpath = [
 
 [tool.coverage.run]
 # Coverage is reported for the KronLSTM code only; the rest of fla is upstream code.
-source = ["fla"]
 include = ["fla/layers/*kronlstm*.py", "fla/models/kronlstm/*", "fla/ops/kronlstm/*"]
 
 [tool.ruff]
