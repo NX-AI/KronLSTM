@@ -153,9 +153,8 @@ class ChunkedKronLSTM(PlainKronLSTM):
         (I + diag(b) M) u = a - b * y0,   M_ts = (k_t^T Gamma_{s->t} k_s) (v_t . v_s) for s < t,
 
     where `Gamma_{s->t}` is the decay from step `s` to `t` and `y0` is what the chunk's starting memory
-    contributes. The matrix is nilpotent, so its inverse is a product of `log2(chunk)` factors: the graph has
-    matrix products only, and a loop over chunks. Every decay is the `exp` of a difference that is at most
-    zero, so nothing overflows.
+    contributes. Forward substitution across all chunks avoids the large cancelling powers
+    of the strictly lower triangle in a repeated-squaring inverse.
 
     Args:
         layer (KronLSTM):
@@ -163,7 +162,10 @@ class ChunkedKronLSTM(PlainKronLSTM):
         chunk (int, Optional):
             The number of steps solved together, a power of two. Default: 16.
 
-    `forward(x, recurrent, conv)` reads every step: there is no mask, so padding goes after the real steps.
+    `forward(x, recurrent, conv, valid=None)` reads every step by default. For external
+    padding, pass a boolean `[B, T]` mask. A false step leaves the memory and convolution
+    cache unchanged. Only outputs at valid steps are meaningful. For streaming ONNX,
+    export with the mask as a fourth input and use it for the final partial block.
     """
 
     def __init__(self, layer: nn.Module, chunk: int = 16) -> None:
@@ -172,13 +174,20 @@ class ChunkedKronLSTM(PlainKronLSTM):
             raise ValueError(f"chunk must be a power of two, got {chunk}")
         self.chunk = chunk
 
-    def forward(self, x: torch.Tensor, recurrent: torch.Tensor, conv: torch.Tensor  # type: ignore[override]
-                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, recurrent: torch.Tensor, conv: torch.Tensor,  # type: ignore[override]
+                valid: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         layer = self.layer
         # the length as a Python int: an exported graph then reads a fixed length with constant chunk shapes
         steps = int(x.shape[1])
-        q, k, v, beta, g, target_gate, conv = self.project(x, None, conv)
+        if valid is not None:
+            x = x.masked_fill(~valid.unsqueeze(2), 0.0)
+        q, k, v, beta, g, target_gate, conv = self.project(x, valid, conv)
         a, b = write_coefficients(layer, v, beta, target_gate)
+        if valid is not None:
+            # Padded tokens neither decay the incoming memory nor write into it.
+            skip = ~valid.unsqueeze(2)
+            g = g.masked_fill(skip.unsqueeze(3), 0.0)
+            a, b = a.masked_fill(skip, 0.0), b.masked_fill(skip, 0.0)
         q = q * layer.k_head_dim ** -0.5
         c = self.chunk
         n = -(-steps // c)
@@ -209,10 +218,11 @@ class ChunkedKronLSTM(PlainKronLSTM):
         m = kk * (v @ v.transpose(3, 4)) * strict
         nil = -b.unsqueeze(4) * m                                          # strictly lower, nilpotent
         eye = torch.eye(c, dtype=nil.dtype, device=x.device)
-        inverse, power = eye + nil, nil
-        for _ in range(c.bit_length() - 2):                                 # (I-N)^-1 = prod (I + N^(2^j))
-            power = power @ power
-            inverse = inverse @ (eye + power)
+        # Solve (I - nil) R = I one row at a time. Each product spans all heads and chunks.
+        inverse = eye[:1] + nil[:, :, :, :1, :]
+        for j in range(1, c):
+            row = eye[j:j + 1] + nil[:, :, :, j:j + 1, :j] @ inverse
+            inverse = torch.cat((inverse, row), dim=3)
         state = recurrent.float()
         outs = []
         for i in range(n):
