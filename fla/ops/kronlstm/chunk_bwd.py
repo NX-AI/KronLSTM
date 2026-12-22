@@ -20,7 +20,9 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.kda.chunk_bwd import chunk_kda_bwd_dAv
+from fla.ops.kronlstm.chunk_fwd import chunk_kronlstm_decayed_keys, chunk_kronlstm_fwd_intra, chunk_kronlstm_rowscale
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
 from fla.ops.utils.op import exp2
@@ -230,6 +232,7 @@ def chunk_kronlstm_bwd_kernel_dhu(
             tl.store(dh0 + o_k4[:, None] * V + o_v[None, :], b_dh4.to(dh0.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
 
 
+@dispatch('kronlstm')
 def chunk_kronlstm_bwd_dhu(q_up, k_up, k_tail, v, gc, Tinv, bs, do, dv_intra, dht, has_h0, scale, chunk_size,
                            cu_seqlens=None, chunk_indices=None, chunk_offsets=None):
     B, T, H, K = k_up.shape
@@ -324,6 +327,12 @@ def chunk_kronlstm_bwd_dAkk(v, dr, u, bs, chunk_size, cu_seqlens=None, chunk_ind
     return dA_kk, A_vv
 
 
+@triton.jit
+def _split_rows(b, HC: tl.constexpr, BK: tl.constexpr):
+    """`[2 HC, BK]` -> its rows `[0, HC)` and `[HC, 2 HC)`."""
+    return tl.split(tl.permute(tl.reshape(b, (2, HC, BK)), (1, 2, 0)))
+
+
 @triton.heuristics({
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
@@ -359,7 +368,7 @@ def chunk_kronlstm_bwd_kernel_intra(
     with gn = gc on the sub-chunk's first row.
     Column side: `2^(gn' - gc_i) sum_j dA[j, i]^T (x_j 2^(gc_j - gn'))`, with gn' = gc on its last row,
     x = q for dA_qk and x = k for dA_kk.
-    Within the sub-chunk both sides loop over its rows, and every exponent is <= 0.
+    Within the sub-chunk one loop over its rows serves both sides, and every exponent is <= 0.
     """
     i_kc, i_t, i_bh = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
@@ -409,24 +418,59 @@ def chunk_kronlstm_bwd_kernel_intra(
         b_gqn = exp2(b_g - b_gn)
         b_dq *= b_gqn
         b_dkr *= b_gqn
-    # row side, within the sub-chunk
-    o_dA = o_c * (H * BT) + i_i * BC
-    p_kj = k + i_ti * (H * K) + o_k
-    p_gkj = gc + i_ti * (H * K) + o_k
-    for j in range(0, min(BC, T - i_ti)):
-        b_dAqk = tl.load(dA_qk + o_dA + j, mask=m_c, other=0.)
-        b_dAkk = tl.load(dA_kk + o_dA + j, mask=m_c, other=0.)
-        b_kj = tl.load(p_kj, mask=m_k, other=0.).to(tl.float32)
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0.).to(tl.float32)
-        m_i = o_i[:, None] >= j
-        b_gqk = exp2(b_g - b_gkj[None, :])
-        b_dq += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
-        b_dkr += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
-        p_kj += H * K
-        p_gkj += H * K
-    b_q = tl.load(q + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.).to(tl.float32)
-    b_k = tl.load(k + o_c[:, None] * (H * K) + o_k[None, :], mask=m_kc, other=0.).to(tl.float32)
-    b_dgc = b_q * b_dq + b_k * b_dkr                        # row sides carry +
+    # within the sub-chunk, step j's tile 2^(gc_i - gc_j) serves both sides: the rank-1 update of rows i >= j,
+    # and summed over those rows, row j of the column side; on two 8-row halves, so the steps j >= HC skip the top one.
+    # The masks carry the rows' validity, a runtime value, so the compiler cannot prove one all-true and contract
+    # the update into an FMA, and rows past T, whose 2^(0 - gc_j) may overflow, stay out of the column sum
+    HC: tl.constexpr = BC // 2
+    o_h = tl.arange(0, HC)
+    o_ct, o_cb = i_ti + o_h, i_ti + HC + o_h
+    m_ct, m_cb = o_ct < T, o_cb < T
+    m_kt, m_kb = m_ct[:, None] & m_k[None, :], m_cb[:, None] & m_k[None, :]
+    b_gt = tl.load(gc + o_ct[:, None] * (H * K) + o_k[None, :], mask=m_kt, other=0.).to(tl.float32)
+    b_gb = tl.load(gc + o_cb[:, None] * (H * K) + o_k[None, :], mask=m_kb, other=0.).to(tl.float32)
+    b_qt = tl.load(q + o_ct[:, None] * (H * K) + o_k[None, :], mask=m_kt, other=0.).to(tl.float32)
+    b_qb = tl.load(q + o_cb[:, None] * (H * K) + o_k[None, :], mask=m_kb, other=0.).to(tl.float32)
+    b_kt = tl.load(k + o_ct[:, None] * (H * K) + o_k[None, :], mask=m_kt, other=0.).to(tl.float32)
+    b_kb = tl.load(k + o_cb[:, None] * (H * K) + o_k[None, :], mask=m_kb, other=0.).to(tl.float32)
+    b_dq_t, b_dq_b = _split_rows(b_dq, HC, BK)
+    b_dkr_t, b_dkr_b = _split_rows(b_dkr, HC, BK)
+    o_dAt, o_dAb = o_ct * (H * BT) + i_i * BC, o_cb * (H * BT) + i_i * BC
+    n_j = min(BC, T - i_ti)
+    b_dktd_t = tl.zeros([HC, BK], dtype=tl.float32)
+    b_dktd_b = tl.zeros([HC, BK], dtype=tl.float32)
+    for j in range(0, min(HC, n_j)):
+        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_dAqk = tl.load(dA_qk + o_dAt + j, mask=m_ct, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dAt + j, mask=m_ct, other=0.)
+        m_i = (o_h[:, None] >= j) & m_ct[:, None]
+        b_gqk = exp2(b_gt - b_gkj[None, :])
+        b_dq_t += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_dkr_t += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_col = tl.sum(tl.where(m_i, (b_dAqk[:, None] * b_qt + b_dAkk[:, None] * b_kt) * b_gqk, 0.), 0)
+        b_dAqk = tl.load(dA_qk + o_dAb + j, mask=m_cb, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dAb + j, mask=m_cb, other=0.)
+        m_i = ((HC + o_h)[:, None] >= j) & m_cb[:, None]
+        b_gqk = exp2(b_gb - b_gkj[None, :])
+        b_dq_b += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_dkr_b += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_col += tl.sum(tl.where(m_i, (b_dAqk[:, None] * b_qb + b_dAkk[:, None] * b_kb) * b_gqk, 0.), 0)
+        b_dktd_t = tl.where((o_h == j)[:, None], b_col[None, :], b_dktd_t)
+    for j in range(HC, n_j):
+        b_kj = tl.load(k + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_gkj = tl.load(gc + (i_ti + j) * (H * K) + o_k, mask=m_k, other=0.).to(tl.float32)
+        b_dAqk = tl.load(dA_qk + o_dAb + j, mask=m_cb, other=0.)
+        b_dAkk = tl.load(dA_kk + o_dAb + j, mask=m_cb, other=0.)
+        m_i = ((HC + o_h)[:, None] >= j) & m_cb[:, None]
+        b_gqk = exp2(b_gb - b_gkj[None, :])
+        b_dq_b += tl.where(m_i, b_dAqk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_dkr_b += tl.where(m_i, b_dAkk[:, None] * b_kj[None, :] * b_gqk, 0.)
+        b_col = tl.sum(tl.where(m_i, (b_dAqk[:, None] * b_qb + b_dAkk[:, None] * b_kb) * b_gqk, 0.), 0)
+        b_dktd_b = tl.where((HC + o_h == j)[:, None], b_col[None, :], b_dktd_b)
+    # row sides carry +
+    b_dgc_t = b_qt * b_dq_t + b_kt * b_dkr_t
+    b_dgc_b = b_qb * b_dq_b + b_kb * b_dkr_b
 
     # column side, later sub-chunks
     b_dkt = tl.zeros([BC, BK], dtype=tl.float32)
@@ -447,28 +491,19 @@ def chunk_kronlstm_bwd_kernel_intra(
             b_dkt += tl.dot(b_dAqk, b_qj * b_gkn)
             b_dkt += tl.dot(b_dAkk, b_kj * b_gkn)
         b_dkt *= exp2(b_gn - b_g)
-    # column side, within the sub-chunk
-    o_dA = i_ti * (H * BT) + i_i * BC + o_i
-    p_qj = q + i_ti * (H * K) + o_k
-    p_kj = k + i_ti * (H * K) + o_k
-    p_gkj = gc + i_ti * (H * K) + o_k
-    for j in range(0, min(BC, T - i_ti)):
-        b_dAqk = tl.load(dA_qk + o_dA + j * (H * BT), mask=m_c, other=0.)
-        b_dAkk = tl.load(dA_kk + o_dA + j * (H * BT), mask=m_c, other=0.)
-        b_qj = tl.load(p_qj, mask=m_k, other=0.).to(tl.float32)
-        b_kj = tl.load(p_kj, mask=m_k, other=0.).to(tl.float32)
-        b_gkj = tl.load(p_gkj, mask=m_k, other=0.).to(tl.float32)
-        m_i = o_i[:, None] <= j
-        b_gkq = exp2(b_gkj[None, :] - b_g)
-        b_dkt += tl.where(m_i, (b_dAqk[:, None] * b_qj[None, :] + b_dAkk[:, None] * b_kj[None, :]) * b_gkq, 0.)
-        p_qj += H * K
-        p_kj += H * K
-        p_gkj += H * K
-    b_dgc -= b_k * b_dkt                                    # column sides carry -
+    b_dkt_t, b_dkt_b = _split_rows(b_dkt, HC, BK)
+    b_dkt_t += b_dktd_t
+    b_dkt_b += b_dktd_b
+    # column sides carry -
+    b_dgc_t -= b_kt * b_dkt_t
+    b_dgc_b -= b_kb * b_dkt_b
 
-    tl.store(dq_g + o_c[:, None] * (H * K) + o_k[None, :], b_dq, mask=m_kc)
-    tl.store(dk_g + o_c[:, None] * (H * K) + o_k[None, :], b_dkr + b_dkt, mask=m_kc)
-    tl.store(dgc_g + o_c[:, None] * (H * K) + o_k[None, :], b_dgc, mask=m_kc)
+    tl.store(dq_g + o_ct[:, None] * (H * K) + o_k[None, :], b_dq_t, mask=m_kt)
+    tl.store(dq_g + o_cb[:, None] * (H * K) + o_k[None, :], b_dq_b, mask=m_kb)
+    tl.store(dk_g + o_ct[:, None] * (H * K) + o_k[None, :], b_dkr_t + b_dkt_t, mask=m_kt)
+    tl.store(dk_g + o_cb[:, None] * (H * K) + o_k[None, :], b_dkr_b + b_dkt_b, mask=m_kb)
+    tl.store(dgc_g + o_ct[:, None] * (H * K) + o_k[None, :], b_dgc_t, mask=m_kt)
+    tl.store(dgc_g + o_cb[:, None] * (H * K) + o_k[None, :], b_dgc_b, mask=m_kb)
 
 
 def chunk_kronlstm_bwd_intra(q, k, gc, dA_qk, dA_kk, chunk_size, cu_seqlens=None, chunk_indices=None):
@@ -568,17 +603,6 @@ def _chunk_kronlstm_bwd_kernel_local(
     b_dr = tl.load(dr + row, mask=m_t, other=0.).to(tl.float32)
     b_dp = -b_bs * b_dr                                          # the score's cotangent
 
-    # through the solve: dT = -(dr (x) u) on the strict lower triangle
-    off_A = row[:, None] * BT + o_j[None, :]
-    m_s = (o_j[:, None] > o_j[None, :]) & m_t[:, None]
-    b_Akk = tl.where(m_s, tl.load(A_kk + off_A, mask=m_t[:, None], other=0.), 0.)
-    b_Avv = tl.load(A_vv + off_A, mask=m_t[:, None], other=0.)
-    b_vn = tl.sum(tl.where(o_j[:, None] == o_j[None, :], b_Avv, 0.), 1)          # v_t . v_t
-    b_dT = tl.where(m_s, -(b_dr[:, None] * b_u[None, :]), 0.)
-    b_dbs = tl.sum(b_dT * b_Akk * b_Avv, 1)                                        # dbeta*, part 1
-    b_dAvv = b_dT * b_bs[:, None] * b_Akk
-    b_sym = b_dAvv + tl.trans(b_dAvv)                                              # dv takes (dA_vv + dA_vv^T) V
-
     # pass 1 over the state: K blocks outside, V blocks inside
     b_p = tl.zeros([BT], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
@@ -631,6 +655,18 @@ def _chunk_kronlstm_bwd_kernel_local(
         tl.store(dq + off_k, b_dq.to(dq.dtype.element_ty), mask=m_kk)
         tl.store(dk + off_k, b_dk.to(dk.dtype.element_ty), mask=m_kk)
         tl.store(dgc + off_k, b_dgc, mask=m_kk)
+
+    # through the solve: dT = -(dr (x) u) on the strict lower triangle.
+    # After pass 1, which does not read it: placed before, the kernel spills about three times as much
+    off_A = row[:, None] * BT + o_j[None, :]
+    m_s = (o_j[:, None] > o_j[None, :]) & m_t[:, None]
+    b_Akk = tl.where(m_s, tl.load(A_kk + off_A, mask=m_t[:, None], other=0.), 0.)
+    b_Avv = tl.load(A_vv + off_A, mask=m_t[:, None], other=0.)
+    b_vn = tl.sum(tl.where(o_j[:, None] == o_j[None, :], b_Avv, 0.), 1)          # v_t . v_t
+    b_dT = tl.where(m_s, -(b_dr[:, None] * b_u[None, :]), 0.)
+    b_dbs = tl.sum(b_dT * b_Akk * b_Avv, 1)                                        # dbeta*, part 1
+    b_dAvv = b_dT * b_bs[:, None] * b_Akk
+    b_sym = b_dAvv + tl.trans(b_dAvv)                                              # dv takes (dA_vv + dA_vv^T) V
 
     # the row scalars: r = pay - beta* p took the solve's cotangent
     b_dbs -= b_dr * b_p
@@ -717,10 +753,13 @@ def chunk_kronlstm_bwd_local(q, k, v, v_new, do, dv_new, gc, beta, target_gate, 
     return dq, dk, dv, dbeta, dct, dgc
 
 
-def chunk_kronlstm_bwd(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h, v_new,
-                       q_up, k_up, k_tail, has_h0, do, dht, scale, beta_max_scaler, decouple_erase,
-                       chunk_size, need_dg=True, cu_seqlens=None, chunk_indices=None, chunk_offsets=None):
+def chunk_kronlstm_bwd(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h, has_h0, do, dht, scale,
+                       beta_max_scaler, decouple_erase, chunk_size, need_dg=True, cu_seqlens=None, chunk_indices=None,
+                       chunk_offsets=None):
     """The backward on tensors padded to a multiple of `chunk_size`, or packed by `cu_seqlens`, with `g` at rank 4.
+
+    `u * v` and the decayed keys are rebuilt here, bitwise the forward's, and the keys are freed after the reverse scan.
+    With `A_kk`, `A_qk` and `Tinv` given as `None`, the forward's intra-chunk stage runs again to rebuild them.
 
     Returns `(dq, dk, dv, dbeta, dg, dct, dh0)`, each in its input's dtype.
     `dg` is `[B, T, H, K]` fp32, or `None` when `need_dg` is `False`;
@@ -732,11 +771,23 @@ def chunk_kronlstm_bwd(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, 
             chunk_indices = prepare_chunk_indices(cu_seqlens, C)
         if chunk_offsets is None:
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, C)
+    k_up = k_tail = None
+    if A_kk is None:
+        A_qk, A_kk, Tinv, k_up, k_tail, _, _ = chunk_kronlstm_fwd_intra(
+            q, k, v, gc, beta, target_gate, scale, beta_max_scaler, decouple_erase, C,
+            cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    v_new = chunk_kronlstm_rowscale(v, u)
     dA_qk, dv_intra = chunk_kda_bwd_dAv(q=q, k=k, v=v_new, do=do, A=A_qk, scale=scale, chunk_size=C,
                                         cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+    del A_qk
+    if k_up is None:
+        q_up, k_up, k_tail = chunk_kronlstm_decayed_keys(q, k, gc, C, cu_seqlens=cu_seqlens)
+    else:
+        q_up, _, _ = chunk_kronlstm_decayed_keys(q, k, gc, C, keys=False, cu_seqlens=cu_seqlens)
     dh, dh0, dv_new, dr = chunk_kronlstm_bwd_dhu(q_up, k_up, k_tail, v, gc, Tinv, bs, do, dv_intra,
                                                  dht, has_h0, scale, C, cu_seqlens=cu_seqlens,
                                                  chunk_indices=chunk_indices, chunk_offsets=chunk_offsets)
+    del q_up, k_up, k_tail, Tinv
     dA_kk, A_vv = chunk_kronlstm_bwd_dAkk(v, dr, u, bs, C, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     dq_g, dk_g, dgc_g = chunk_kronlstm_bwd_intra(q, k, gc, dA_qk, dA_kk, C, cu_seqlens=cu_seqlens,
                                                  chunk_indices=chunk_indices)

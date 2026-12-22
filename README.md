@@ -3,7 +3,7 @@
 [![arXiv](https://img.shields.io/badge/arXiv-2610.26834-b31b1b.svg)](https://arxiv.org/abs/2610.26834)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Triton kernels and a PyTorch layer for KronLSTM, from the paper *Kronecker Delta Rule for Long Context Linear Attention* ([arXiv:2610.26834](https://arxiv.org/abs/2610.26834)).
+Triton kernels, optional TileLang scans for H100, and a PyTorch layer for KronLSTM, from the paper *Kronecker Delta Rule for Long Context Linear Attention* ([arXiv:2610.26834](https://arxiv.org/abs/2610.26834)).
 
 <p align="center">
   <img src="kronlstm-memory.gif" width="50%" alt="Animation of one new value written into three memories. In mLSTM the write disturbs every stored value; in Gated DeltaNet it erases the values that share the new key; in KronLSTM it changes only the overlapping key and value pair, so stored memories survive long contexts.">
@@ -27,10 +27,10 @@ This repository is a snapshot of [FLA](https://github.com/fla-org/flash-linear-a
 
 | Path | Contents |
 | --- | --- |
-| [`fla/ops/kronlstm/`](fla/ops/kronlstm/) | `chunk_kronlstm` (training: chunkwise forward and backward), `fused_recurrent_kronlstm` (inference: token-by-token forward), and the naive PyTorch references |
+| [`fla/ops/kronlstm/`](fla/ops/kronlstm/) | `chunk_kronlstm` (training: chunkwise forward and backward, with optional TileLang scans in `backends/tilelang/`), `fused_recurrent_kronlstm` (inference: token-by-token forward), and the naive PyTorch references |
 | [`fla/layers/kronlstm.py`](fla/layers/kronlstm.py) | the `KronLSTM` token-mixing layer |
 | [`fla/models/kronlstm/`](fla/models/kronlstm/) | `KronLSTMConfig`, `KronLSTMModel` and `KronLSTMForCausalLM`: the paper's language model, optionally with sliding-window attention layers |
-| [`tests/ops/test_kronlstm.py`](tests/ops/test_kronlstm.py), [`tests/layers/test_kronlstm_layer.py`](tests/layers/test_kronlstm_layer.py), [`tests/models/test_modeling_kronlstm.py`](tests/models/test_modeling_kronlstm.py) | tests of the kernels against the references, of the layer, and of the model |
+| [`tests/ops/test_kronlstm.py`](tests/ops/test_kronlstm.py), [`tests/ops/test_kronlstm_tilelang.py`](tests/ops/test_kronlstm_tilelang.py), [`tests/layers/test_kronlstm_layer.py`](tests/layers/test_kronlstm_layer.py), [`tests/models/test_modeling_kronlstm.py`](tests/models/test_modeling_kronlstm.py) | tests of the kernels against the references, of the TileLang scans against the Triton scans, of the layer, and of the model |
 | [`benchmarks/ops/registry.py`](benchmarks/ops/registry.py) | `chunk_kronlstm` and `fused_recurrent_kronlstm` in FLA's benchmark runner |
 
 ## Pretrained models
@@ -62,7 +62,15 @@ Models with attention layers, such as the hybrid pretrained models, also need [F
 pip install flash-attn --no-build-isolation
 ```
 
-KronLSTM was developed and tested on NVIDIA Hopper (H100) and Ampere (A100) GPUs with PyTorch 2.13 and Triton 3.7.1 (the CUDA 13.0 build of PyTorch on H100, the CUDA 12.6 build on A100). Other GPUs and backends are untested.
+On an H100, the two scans of `chunk_kronlstm` can run in TileLang, which is faster for long sequences and small batches. The TileLang scans are validated with TileLang 0.1.15 only, so install that version (FLA's `[tilelang]` extra does not pin it):
+
+```sh
+pip install tilelang==0.1.15
+```
+
+With `tilelang` installed and `nvcc` on the path, `chunk_kronlstm` uses the TileLang scans for bf16 inputs with $K=V=128$ on an H100, and the Triton scans for everything else. `FLA_TILELANG=0` keeps the Triton scans everywhere.
+
+KronLSTM was developed and tested on NVIDIA Hopper (H100) and Ampere (A100) GPUs with PyTorch 2.13 and Triton 3.7.1 (the CUDA 13.0 build of PyTorch on H100, the CUDA 12.6 build on A100). The TileLang scans were tested on H100 with TileLang 0.1.15, PyTorch 2.9.1 and Triton 3.7.1. Other GPUs and backends are untested.
 
 ## Usage
 
@@ -125,11 +133,11 @@ o, final_state = chunk_kronlstm(q, k, v, g, beta, output_final_state=True, decou
 ## Tests and benchmarks
 
 ```sh
-pytest tests/ops/test_kronlstm.py tests/layers/test_kronlstm_layer.py tests/models/test_modeling_kronlstm.py
+pytest tests/ops/test_kronlstm.py tests/ops/test_kronlstm_tilelang.py tests/layers/test_kronlstm_layer.py tests/models/test_modeling_kronlstm.py
 python -m benchmarks.ops.run --op chunk_kronlstm chunk_kda chunk_gdn2
 ```
 
-Each test shape compiles every autotuning config of the kernels, so the first run with an empty Triton cache takes about an hour on one H100. Later runs reuse the cache.
+`test_kronlstm_tilelang.py` checks the TileLang scans against the Triton scans and skips without TileLang. Each test shape compiles every autotuning config of the kernels, so the first run with an empty Triton cache takes about an hour on one H100. Later runs reuse the cache.
 
 ## Limitations
 

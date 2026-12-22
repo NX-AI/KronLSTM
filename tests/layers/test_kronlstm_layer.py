@@ -34,6 +34,53 @@ def ieee_fp32_dots():
         yield
 
 
+def test_l2normalize_matches_f_normalize():
+    """The norm's output-based backward: F.normalize's forward bits (also under autocast), a gradient no further from
+    float64 autograd than torch's bf16 one, and dy / eps on rows below eps."""
+    torch.manual_seed(0)
+    x = F.silu(torch.randn(4, 256, 4, 128, device=device)).to(torch.bfloat16)
+    dy = torch.randn_like(x)
+    xr = x.double().requires_grad_(True)
+    F.normalize(xr, dim=-1).backward(dy.double())
+    for autocast in (False, True):
+        xo, xn = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=autocast):
+            yo = F.normalize(xo, dim=-1).to(xo.dtype)
+            yn = kronlstm.L2NormalizeFunction.apply(xn, 1e-12)
+        yo.backward(dy)
+        yn.backward(dy)
+        assert torch.equal(yo, yn)
+        err_old, err_new = ((g.double() - xr.grad).norm() / xr.grad.norm() for g in (xo.grad, xn.grad))
+        assert err_new <= 1.1 * err_old, (autocast, err_old.item(), err_new.item())
+    z = torch.zeros(2, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dz = torch.randn_like(z)
+    yz = kronlstm.L2NormalizeFunction.apply(z, 1e-12)
+    yz.backward(dz)
+    assert not yz.any() and torch.equal(z.grad, (dz.float() / 1e-12).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize('rule_kw', LAYER_RULES)
+def test_kronlstm_norm_switch_changes_only_the_norm_backward(rule_kw, monkeypatch):
+    """`FLA_KRONLSTM_NORM_FROM_OUTPUT`: the same output either way, gradients within the norm backward's rounding."""
+    torch.manual_seed(0)
+    layer = kronlstm.KronLSTM(**LAYER_SMALL, **rule_kw).to(device, torch.bfloat16)
+    with torch.no_grad():
+        layer.g_proj.weight.normal_(0, 0.02)
+    x = torch.randn(2, 200, LAYER_SMALL['hidden_size'], device=device, dtype=torch.bfloat16)
+    dy = torch.randn_like(x)
+    res = {}
+    for flag in (False, True):
+        monkeypatch.setattr(kronlstm, 'NORM_FROM_OUTPUT', flag)
+        layer.zero_grad(set_to_none=True)
+        xx = x.clone().requires_grad_(True)
+        y = layer(xx)[0]
+        y.backward(dy)
+        res[flag] = (y.detach(), {'x': xx.grad, **{n: p.grad for n, p in layer.named_parameters()}})
+    assert torch.equal(res[False][0], res[True][0])
+    for name, g in res[False][1].items():
+        assert_close(name, g, res[True][1][name], 1e-2)
+
+
 @pytest.mark.parametrize('rule_kw', LAYER_RULES)
 def test_kronlstm_decode_with_cache_matches_full_forward(rule_kw):
     """One call over the prompt, then one-token calls through the cache, against one chunkwise call over the sequence."""

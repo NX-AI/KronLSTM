@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import os
 import warnings
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,40 @@ DECAY_GATES = ('vector', 'scalar')
 # the output gate's bias at initialisation: sigmoid(3) ~ 0.95, so the layer starts close to an ungated one;
 # it is exempt from weight decay, which would pull the gate back towards half open
 OUT_GATE_BIAS_INIT = 3.0
+
+
+# FLA_KRONLSTM_NORM_FROM_OUTPUT=0 differentiates q, k and v's L2 norm through torch's autograd again (read at import)
+NORM_FROM_OUTPUT = os.environ.get('FLA_KRONLSTM_NORM_FROM_OUTPUT', '1') != '0'
+
+
+class L2NormalizeFunction(torch.autograd.Function):
+    """`F.normalize(x, dim=-1).to(x.dtype)`, the same forward bits, with a backward that reads the output and the norm.
+
+    torch's autograd keeps the input; the chunk op keeps the output for its own backward, so reading the output leaves
+    one copy of q, k and v per layer instead of two. The gradient is computed in fp32 and rounded once.
+    """
+
+    @staticmethod
+    def forward(ctx, x, eps):
+        n = x.norm(2.0, -1, keepdim=True)
+        y = (x / n.clamp_min(eps).expand_as(x)).to(x.dtype)
+        ctx.save_for_backward(y, n)
+        ctx.eps = eps
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        y, n = ctx.saved_tensors
+        n, yf, dyf = n.float(), y.float(), dy.float()
+        # x / max(|x|, eps) has the gradient (dy - y <y, dy>) / |x| above eps and dy / eps below it
+        dx = torch.where(n > ctx.eps, (dyf - yf * (yf * dyf).sum(-1, keepdim=True)) / n, dyf / ctx.eps)
+        return dx.to(dy.dtype), None
+
+
+def _l2normalize(x: torch.Tensor) -> torch.Tensor:
+    if NORM_FROM_OUTPUT:
+        return L2NormalizeFunction.apply(x, 1e-12)
+    return F.normalize(x, dim=-1).to(x.dtype)
 
 
 @torch.compiler.disable
@@ -305,9 +340,9 @@ class KronLSTM(nn.Module):
         # back to the projection's dtype after the norm, which autocast runs in fp32:
         # under bf16 autocast the op then runs its bf16 kernels, whose scan holds the [K, V] state at every head dim
         # (the fp32 one stops at 128 x 128)
-        q, k = (F.normalize(x, dim=-1).to(x.dtype) for x in (q, k))
+        q, k = (_l2normalize(x) for x in (q, k))
         if self.normalize_v:
-            v = F.normalize(v, dim=-1).to(v.dtype)
+            v = _l2normalize(v)
 
         if self.use_beta:
             beta = self.b_proj(hidden_states).sigmoid()

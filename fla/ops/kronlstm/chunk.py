@@ -10,6 +10,8 @@
 The forward lives in `chunk_fwd.py` and the backward in `chunk_bwd.py`; `README.md` describes both.
 """
 
+import os
+
 import torch
 
 from fla.ops.kronlstm.chunk_bwd import chunk_kronlstm_bwd
@@ -34,9 +36,12 @@ class ChunkKronLSTMFunction(torch.autograd.Function):
                                  cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_offsets=chunk_offsets)
         if not need_grad:
             return out
-        o, ht, (gc, A_kk, A_qk, Tinv, bs, u, h, v_new, q_up, k_up, k_tail) = out
-        ctx.save_for_backward(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h, v_new,
-                              q_up, k_up, k_tail, cu_seqlens, chunk_indices, chunk_offsets)
+        o, ht, (gc, A_kk, A_qk, Tinv, bs, u, h) = out
+        # FLA_KRONLSTM_RECOMPUTE_INTRA=1 keeps neither Gram nor the inverse: the backward reruns the intra-chunk stage
+        if os.environ.get('FLA_KRONLSTM_RECOMPUTE_INTRA', '0') == '1':
+            A_kk = A_qk = Tinv = None
+        ctx.save_for_backward(q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h,
+                              cu_seqlens, chunk_indices, chunk_offsets)
         ctx.has_h0 = initial_state is not None
         ctx.scale, ctx.chunk_size = scale, chunk_size
         ctx.beta_max_scaler, ctx.decouple_erase, ctx.need_dg = beta_max_scaler, decouple_erase, need_dg
@@ -46,10 +51,10 @@ class ChunkKronLSTMFunction(torch.autograd.Function):
     @input_guard
     @autocast_custom_bwd
     def backward(ctx, do, dht):
-        (q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h, v_new, q_up, k_up, k_tail,
+        (q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h,
          cu_seqlens, chunk_indices, chunk_offsets) = ctx.saved_tensors
         dq, dk, dv, dbeta, dg, dct, dh0 = chunk_kronlstm_bwd(
-            q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h, v_new, q_up, k_up, k_tail,
+            q, k, v, beta, target_gate, gc, A_kk, A_qk, Tinv, bs, u, h,
             ctx.has_h0, do.contiguous(), None if dht is None else dht.contiguous(), ctx.scale,
             ctx.beta_max_scaler, ctx.decouple_erase, ctx.chunk_size, need_dg=ctx.need_dg,
             cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_offsets=chunk_offsets)

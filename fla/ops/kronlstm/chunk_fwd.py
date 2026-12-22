@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from fla.backends import dispatch
 from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, prepare_chunk_offsets
 from fla.ops.utils.cache import fla_cache_autotune
@@ -200,6 +201,7 @@ def chunk_kronlstm_fwd_kernel_h(
             tl.store(ht + o_k4[:, None] * V + o_v[None, :], b_h4.to(ht.dtype.element_ty), mask=m_k4[:, None] & m_v[None, :])
 
 
+@dispatch('kronlstm')
 def chunk_kronlstm_fwd_h(k_up, k_tail, v, gc, Tinv, bs, pay, initial_state, output_final_state, chunk_size,
                          cu_seqlens=None, chunk_indices=None, chunk_offsets=None):
     B, T, H, K = k_up.shape
@@ -222,8 +224,8 @@ def chunk_kronlstm_fwd_h(k_up, k_tail, v, gc, Tinv, bs, pay, initial_state, outp
 
 
 # the intra-chunk half in GDN-2's two-kernel shape:
-# a token-parallel kernel for the diagonal 16x16 blocks of both key Grams,
-# and one kernel per (chunk, head) for the other blocks, beta*, (I + T)^-1 and the decayed keys;
+# a token-parallel kernel for the diagonal 16x16 blocks of both key Grams and the decayed keys,
+# and one kernel per (chunk, head) for the other blocks, beta* and (I + T)^-1;
 # exponents are referenced to sub-chunk boundaries, 2^(gc_t - gc_s) = 2^(gc_t - gn) 2^(gn - gc_s),
 # with both factors <= 1, so nothing overflows at any gate magnitude
 
@@ -242,6 +244,8 @@ def chunk_kronlstm_fwd_kernel_intra_diag(
     gc,         # [B, T, H, K]   fp32, cumulative log2 decay within the chunk
     A_qk,       # out [B, T, H, BT] fp32   the diagonal 16x16 blocks, scale folded in, causal incl. diagonal
     A_kk,       # out [B, T, H, BT] fp32   the diagonal 16x16 blocks, strict lower
+    k_up,       # out [B, T, H, K]   k * 2^gc
+    k_tail,     # out [B, T, H, K]   k * 2^(gc_C - gc)
     scale,
     cu_seqlens,     # [N + 1] or None
     N,
@@ -254,7 +258,8 @@ def chunk_kronlstm_fwd_kernel_intra_diag(
     BH: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    """One program per (token, group of BH heads) writes the token's row of the diagonal 16x16 block of both Grams.
+    """One program per (token, group of BH heads) writes the token's row of the diagonal 16x16 block of both Grams,
+    and the token's decayed keys.
 
     Every entry of the row is written, zeros above the diagonal included; `inter` writes the blocks off the diagonal.
     """
@@ -282,6 +287,8 @@ def chunk_kronlstm_fwd_kernel_intra_diag(
     q += bos * H * K
     k += bos * H * K
     gc += bos * H * K
+    k_up += bos * H * K
+    k_tail += bos * H * K
     A_qk += bos * H * BT
     A_kk += bos * H * BT
     o_h = tl.arange(0, BH)
@@ -292,21 +299,104 @@ def chunk_kronlstm_fwd_kernel_intra_diag(
     b_q = tl.load(q + off, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
     b_k = tl.load(k + off, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
     b_g = tl.load(gc + off, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
-    for j in range(i_ts, min(T, i_ts + BC)):
+    # the decayed keys: k * 2^gc, and k * 2^(gc_C - gc) against the chunk's last row C
+    off_l = (min(T, (i_c + 1) * BT) - 1) * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
+    b_gl = tl.load(gc + off_l, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
+    b_e = exp2(b_g)
+    tl.store(k_up + off, (b_k * b_e).to(k_up.dtype.element_ty), mask=m_h[:, None] & m_k[None, :])
+    tl.store(k_tail + off, (b_k * exp2(b_gl - b_g)).to(k_tail.dtype.element_ty), mask=m_h[:, None] & m_k[None, :])
+    # the causal entries j <= t, one column per step
+    for j in range(i_ts, i_t + 1):
         offj = j * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
         b_kj = tl.load(k + offj, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
         b_gj = tl.load(gc + offj, mask=m_h[:, None] & m_k[None, :], other=0.).to(tl.float32)
-        # 2^(gc_t - gc_j) <= 1 for j <= t; for j > t the exponent is clamped, so no Inf meets the zero (Inf * 0 is NaN)
+        # 2^(gc_t - gc_j) <= 1 for j <= t, and the clamp keeps it so
         b_kgj = tl.where(m_k[None, :], b_kj * exp2(tl.minimum(b_g - b_gj, 0.)), 0.)
-        b_Aqk = tl.where(j <= i_t, tl.sum(b_q * b_kgj, 1) * scale, 0.)
+        b_Aqk = tl.sum(b_q * b_kgj, 1) * scale
         b_Akk = tl.where(j < i_t, tl.sum(b_k * b_kgj, 1), 0.)
         tl.store(A_qk + i_t * H * BT + (i_hg * BH + o_h) * BT + j % BT, b_Aqk, mask=m_h)
         tl.store(A_kk + i_t * H * BT + (i_hg * BH + o_h) * BT + j % BT, b_Akk, mask=m_h)
+    # the entries above the diagonal, up to the sequence's end, in one store
+    o_c = i_ts + tl.arange(0, BC)
+    m_z = m_h[:, None] & ((o_c > i_t) & (o_c < T))[None, :]
+    off_z = i_t * H * BT + (i_hg * BH + o_h)[:, None] * BT + (o_c % BT)[None, :]
+    b_z = tl.zeros([BH, BC], dtype=tl.float32)
+    tl.store(A_qk + off_z, b_z, mask=m_z)
+    tl.store(A_kk + off_z, b_z, mask=m_z)
+
+
+@triton.heuristics({
+    'STORE_K': lambda args: args['k_up'] is not None,
+    'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+})
+@fla_cache_autotune(
+    configs=[triton.Config({'BH': BH}, num_warps=nw) for BH in [1, 2, 4, 8] for nw in [1, 2, 4, 8]],
+    key=['K', 'H'],
+    **autotune_cache_kwargs,
+)
+@triton.jit(do_not_specialize=['T', 'N'])
+def chunk_kronlstm_fwd_kernel_decayed_keys(
+    q,          # [B, T, H, K]
+    k,          # [B, T, H, K]
+    gc,         # [B, T, H, K]   fp32, cumulative log2 decay within the chunk
+    q_up,       # out [B, T, H, K]   q * 2^gc
+    k_up,       # out [B, T, H, K]   k * 2^gc (or None)
+    k_tail,     # out [B, T, H, K]   k * 2^(gc_C - gc) (or None)
+    cu_seqlens,     # [N + 1] or None
+    N,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    BT: tl.constexpr,
+    BH: tl.constexpr,
+    STORE_K: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+):
+    """One program per (token, group of BH heads) writes the token's decayed query and keys
+    with `intra_diag`'s arithmetic, so the backward rebuilds the forward's bits instead of keeping them."""
+    i_tg, i_hg = tl.program_id(0).to(tl.int64), tl.program_id(1)
+    if IS_VARLEN:
+        left, right = 0, N
+        for _ in range(20):
+            if left < right:
+                mid = (left + right) // 2
+                if i_tg < tl.load(cu_seqlens + mid + 1).to(tl.int32):
+                    right = mid
+                else:
+                    left = mid + 1
+        i_n = left
+        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T = eos - bos
+        i_t = i_tg - bos
+    else:
+        bos = (i_tg // T) * T
+        i_t = i_tg % T
+    i_c = i_t // BT
+    q += bos * H * K
+    k += bos * H * K
+    gc += bos * H * K
+    q_up += bos * H * K
+    o_h = tl.arange(0, BH)
+    o_k = tl.arange(0, BK)
+    m_hk = ((i_hg * BH + o_h) < H)[:, None] & (o_k < K)[None, :]
+    off = i_t * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
+    b_q = tl.load(q + off, mask=m_hk, other=0.).to(tl.float32)
+    b_g = tl.load(gc + off, mask=m_hk, other=0.).to(tl.float32)
+    b_e = exp2(b_g)
+    tl.store(q_up + off, (b_q * b_e).to(q_up.dtype.element_ty), mask=m_hk)
+    if STORE_K:
+        k_up += bos * H * K
+        k_tail += bos * H * K
+        b_k = tl.load(k + off, mask=m_hk, other=0.).to(tl.float32)
+        off_l = (min(T, (i_c + 1) * BT) - 1) * H * K + (i_hg * BH + o_h)[:, None] * K + o_k[None, :]
+        b_gl = tl.load(gc + off_l, mask=m_hk, other=0.).to(tl.float32)
+        tl.store(k_up + off, (b_k * b_e).to(k_up.dtype.element_ty), mask=m_hk)
+        tl.store(k_tail + off, (b_k * exp2(b_gl - b_g)).to(k_tail.dtype.element_ty), mask=m_hk)
 
 
 @triton.heuristics({
     'HAS_CT': lambda args: args['ct'] is not None,
-    'STORE_QUP': lambda args: args['q_up'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
 })
 @fla_cache_autotune(
@@ -316,7 +406,7 @@ def chunk_kronlstm_fwd_kernel_intra_diag(
 )
 @triton.jit(do_not_specialize=['T'])
 def chunk_kronlstm_fwd_kernel_inter(
-    q,          # [B, T, H, K]   only read when STORE_QUP
+    q,          # [B, T, H, K]
     k,          # [B, T, H, K]
     v,          # [B, T, H, V]
     gc,         # [B, T, H, K]   fp32
@@ -324,9 +414,6 @@ def chunk_kronlstm_fwd_kernel_inter(
     ct,         # [B, T, H] or None
     A_qk,       # in/out [B, T, H, BT] fp32: diagonal blocks in, the other blocks out
     A_kk,       # in/out [B, T, H, BT] fp32   same
-    q_up,       # out [B, T, H, K]   q * 2^gc (or None)
-    k_up,       # out [B, T, H, K]   k * 2^gc
-    k_tail,     # out [B, T, H, K]   k * 2^(gc_C - gc)
     bs,         # out [B, T, H]      beta* = s beta / ||v||^2
     pay,        # out [B, T, H]      write_gate * target
     Tinv,       # out [B, T, H, BT] fp32   (I + T)^-1, T = strict(beta* . A_kk . A_vv)
@@ -345,7 +432,6 @@ def chunk_kronlstm_fwd_kernel_inter(
     BV: tl.constexpr,
     DECOUPLE_ERASE: tl.constexpr,
     HAS_CT: tl.constexpr,
-    STORE_QUP: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
@@ -369,7 +455,6 @@ def chunk_kronlstm_fwd_kernel_inter(
         tn1, tn2, tn3 = min(tc1, T - 1), min(tc2, T - 1), min(tc3, T - 1)
     else:
         tn1, tn2, tn3 = tc1, tc2, tc3
-    last_idx = min(T, tc0 + BT) - 1
     o_i = tl.arange(0, BC)
     m0 = (tc0 + o_i) < T
     m1 = (tc1 + o_i) < T
@@ -473,7 +558,7 @@ def chunk_kronlstm_fwd_kernel_inter(
         tl.store(bs + r3, b_bs3, mask=m3)
         tl.store(pay + r3, b_pay3, mask=m3)
 
-    # the key Grams' off-diagonal blocks and the decayed keys, in one pass over K:
+    # the key Grams' off-diagonal blocks, in one pass over K:
     # A_ij = (X_i 2^(gc_i - gn_i)) (K_j 2^(gn_i - gc_j))^T with gn_i = gc on block i's first row,
     # X = q for A_qk (scale folded in) and X = k for A_kk; block j's factor is shared by both
     if NC > 1:
@@ -493,29 +578,15 @@ def chunk_kronlstm_fwd_kernel_inter(
     for i_k in range(tl.cdiv(K, BK)):
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
-        b_gl = tl.load(gc + ((bos + last_idx) * H + i_h) * K + o_k, mask=m_k, other=0.).to(tl.float32)
         # block 0
         mk0 = m0[:, None] & m_k[None, :]
         b_k0 = tl.load(k + r0[:, None] * K + o_k[None, :], mask=mk0, other=0.).to(tl.float32)
         b_g0 = tl.load(gc + r0[:, None] * K + o_k[None, :], mask=mk0, other=0.).to(tl.float32)
-        b_e0 = exp2(b_g0)
-        tl.store(k_up + r0[:, None] * K + o_k[None, :], (b_k0 * b_e0).to(k_up.dtype.element_ty), mask=mk0)
-        tl.store(k_tail + r0[:, None] * K + o_k[None, :],
-                 (b_k0 * exp2(b_gl[None, :] - b_g0)).to(k_tail.dtype.element_ty), mask=mk0)
-        if STORE_QUP:
-            b_q0 = tl.load(q + r0[:, None] * K + o_k[None, :], mask=mk0, other=0.).to(tl.float32)
-            tl.store(q_up + r0[:, None] * K + o_k[None, :], (b_q0 * b_e0).to(q_up.dtype.element_ty), mask=mk0)
         if NC > 1:
             mk1 = m1[:, None] & m_k[None, :]
             b_q1 = tl.load(q + r1[:, None] * K + o_k[None, :], mask=mk1, other=0.).to(tl.float32)
             b_k1 = tl.load(k + r1[:, None] * K + o_k[None, :], mask=mk1, other=0.).to(tl.float32)
             b_g1 = tl.load(gc + r1[:, None] * K + o_k[None, :], mask=mk1, other=0.).to(tl.float32)
-            b_e1 = exp2(b_g1)
-            tl.store(k_up + r1[:, None] * K + o_k[None, :], (b_k1 * b_e1).to(k_up.dtype.element_ty), mask=mk1)
-            tl.store(k_tail + r1[:, None] * K + o_k[None, :],
-                     (b_k1 * exp2(b_gl[None, :] - b_g1)).to(k_tail.dtype.element_ty), mask=mk1)
-            if STORE_QUP:
-                tl.store(q_up + r1[:, None] * K + o_k[None, :], (b_q1 * b_e1).to(q_up.dtype.element_ty), mask=mk1)
             b_gn1 = tl.load(gc + ((bos + tn1) * H + i_h) * K + o_k, mask=m_k, other=0.).to(tl.float32)
             b_gqn1 = tl.where(m1[:, None], exp2(b_g1 - b_gn1[None, :]), 0.)
             b_kgt = tl.trans(b_k0 * exp2(b_gn1[None, :] - b_g0))
@@ -526,12 +597,6 @@ def chunk_kronlstm_fwd_kernel_inter(
             b_q2 = tl.load(q + r2[:, None] * K + o_k[None, :], mask=mk2, other=0.).to(tl.float32)
             b_k2 = tl.load(k + r2[:, None] * K + o_k[None, :], mask=mk2, other=0.).to(tl.float32)
             b_g2 = tl.load(gc + r2[:, None] * K + o_k[None, :], mask=mk2, other=0.).to(tl.float32)
-            b_e2 = exp2(b_g2)
-            tl.store(k_up + r2[:, None] * K + o_k[None, :], (b_k2 * b_e2).to(k_up.dtype.element_ty), mask=mk2)
-            tl.store(k_tail + r2[:, None] * K + o_k[None, :],
-                     (b_k2 * exp2(b_gl[None, :] - b_g2)).to(k_tail.dtype.element_ty), mask=mk2)
-            if STORE_QUP:
-                tl.store(q_up + r2[:, None] * K + o_k[None, :], (b_q2 * b_e2).to(q_up.dtype.element_ty), mask=mk2)
             b_gn2 = tl.load(gc + ((bos + tn2) * H + i_h) * K + o_k, mask=m_k, other=0.).to(tl.float32)
             b_gqn2 = tl.where(m2[:, None], exp2(b_g2 - b_gn2[None, :]), 0.)
             b_qg2 = b_q2 * b_gqn2
@@ -546,12 +611,6 @@ def chunk_kronlstm_fwd_kernel_inter(
             b_q3 = tl.load(q + r3[:, None] * K + o_k[None, :], mask=mk3, other=0.).to(tl.float32)
             b_k3 = tl.load(k + r3[:, None] * K + o_k[None, :], mask=mk3, other=0.).to(tl.float32)
             b_g3 = tl.load(gc + r3[:, None] * K + o_k[None, :], mask=mk3, other=0.).to(tl.float32)
-            b_e3 = exp2(b_g3)
-            tl.store(k_up + r3[:, None] * K + o_k[None, :], (b_k3 * b_e3).to(k_up.dtype.element_ty), mask=mk3)
-            tl.store(k_tail + r3[:, None] * K + o_k[None, :],
-                     (b_k3 * exp2(b_gl[None, :] - b_g3)).to(k_tail.dtype.element_ty), mask=mk3)
-            if STORE_QUP:
-                tl.store(q_up + r3[:, None] * K + o_k[None, :], (b_q3 * b_e3).to(q_up.dtype.element_ty), mask=mk3)
             b_gn3 = tl.load(gc + ((bos + tn3) * H + i_h) * K + o_k, mask=m_k, other=0.).to(tl.float32)
             b_gqn3 = tl.where(m3[:, None], exp2(b_g3 - b_gn3[None, :]), 0.)
             b_qg3 = b_q3 * b_gqn3
@@ -678,10 +737,10 @@ def chunk_kronlstm_fwd_kernel_inter(
 
 
 def chunk_kronlstm_fwd_intra(q, k, v, gc, beta, target_gate, scale, beta_max_scaler, decouple_erase, chunk_size,
-                             need_q_up=False, cu_seqlens=None, chunk_indices=None):
+                             cu_seqlens=None, chunk_indices=None):
     """The intra-chunk half in two launches: both key Grams, `beta*`, `(I + T)^-1` and the decayed keys.
 
-    Returns `(A_qk, A_kk, Tinv, q_up, k_up, k_tail, bs, pay)`; the three `[B, T, H, BT]` tensors are fp32
+    Returns `(A_qk, A_kk, Tinv, k_up, k_tail, bs, pay)`; the three `[B, T, H, BT]` tensors are fp32
     and fully defined, `A_qk` carries `scale` and `A_kk` does not.
     """
     B, T, H, K = k.shape
@@ -698,22 +757,71 @@ def chunk_kronlstm_fwd_intra(q, k, v, gc, beta, target_gate, scale, beta_max_sca
     A_kk = k.new_empty(B, T, H, BT, dtype=torch.float32)
     Tinv = k.new_empty(B, T, H, BT, dtype=torch.float32)
     k_up, k_tail = torch.empty_like(k), torch.empty_like(k)
-    q_up = torch.empty_like(q) if need_q_up else None
     bs = k.new_empty(B, T, H, dtype=torch.float32)
     pay = k.new_empty(B, T, H, dtype=torch.float32)
 
     def grid(meta):
         return (B * T, triton.cdiv(H, meta['BH']))
     chunk_kronlstm_fwd_kernel_intra_diag[grid](
-        q=q, k=k, gc=gc, A_qk=A_qk, A_kk=A_kk, scale=scale, cu_seqlens=cu_seqlens, N=N, T=T, H=H, K=K,
+        q=q, k=k, gc=gc, A_qk=A_qk, A_kk=A_kk, k_up=k_up, k_tail=k_tail, scale=scale, cu_seqlens=cu_seqlens,
+        N=N, T=T, H=H, K=K,
         BK=max(16, triton.next_power_of_2(K)), BT=BT, BC=BC,
     )
-    kw = dict(q=q, k=k, v=v, gc=gc, beta=beta, ct=target_gate, A_qk=A_qk, A_kk=A_kk, q_up=q_up, k_up=k_up,
-              k_tail=k_tail, bs=bs, pay=pay, Tinv=Tinv, scale=scale, s=beta_max_scaler, cu_seqlens=cu_seqlens,
-              chunk_indices=chunk_indices, T=T, H=H, K=K, V=V, BT=BT, BC=BC, NC=NC,
-              BV=min(64, triton.next_power_of_2(V)), DECOUPLE_ERASE=decouple_erase)
+    kw = dict(q=q, k=k, v=v, gc=gc, beta=beta, ct=target_gate, A_qk=A_qk, A_kk=A_kk, bs=bs, pay=pay, Tinv=Tinv,
+              scale=scale, s=beta_max_scaler, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
+              T=T, H=H, K=K, V=V, BT=BT, BC=BC, NC=NC, BV=min(64, triton.next_power_of_2(V)), DECOUPLE_ERASE=decouple_erase)
     chunk_kronlstm_fwd_kernel_inter[(NT, B * H)](**kw)
-    return A_qk, A_kk, Tinv, q_up, k_up, k_tail, bs, pay
+    return A_qk, A_kk, Tinv, k_up, k_tail, bs, pay
+
+
+def chunk_kronlstm_decayed_keys(q, k, gc, chunk_size, keys=True, cu_seqlens=None):
+    """`q_up = q * 2^gc` and, with `keys`, `k_up` and `k_tail` as `chunk_kronlstm_fwd_intra` writes them, bitwise.
+
+    Returns `(q_up, k_up, k_tail)`, with `None` for the keys when `keys` is `False`.
+    """
+    B, T, H, K = k.shape
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+    q_up = torch.empty_like(q)
+    k_up, k_tail = (torch.empty_like(k), torch.empty_like(k)) if keys else (None, None)
+
+    def grid(meta):
+        return (B * T, triton.cdiv(H, meta['BH']))
+    chunk_kronlstm_fwd_kernel_decayed_keys[grid](
+        q=q, k=k, gc=gc, q_up=q_up, k_up=k_up, k_tail=k_tail, cu_seqlens=cu_seqlens,
+        N=N, T=T, H=H, K=K, BK=max(16, triton.next_power_of_2(K)), BT=chunk_size,
+    )
+    return q_up, k_up, k_tail
+
+
+@triton.jit
+def chunk_kronlstm_fwd_kernel_rowscale(
+    v,          # [R, V]
+    u,          # [R] fp32
+    v_new,      # out [R, V]   u * v
+    R,
+    V: tl.constexpr,
+    BR: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """`u * v` in fp32, rounded once to v's dtype, as both scans store it."""
+    o_r = (tl.program_id(0) * BR + tl.arange(0, BR)).to(tl.int64)
+    o_v = tl.arange(0, BV)
+    m = (o_r < R)[:, None] & (o_v < V)[None, :]
+    b_v = tl.load(v + o_r[:, None] * V + o_v[None, :], mask=m, other=0.)
+    b_u = tl.load(u + o_r, mask=o_r < R, other=0.).to(tl.float32)
+    tl.store(v_new + o_r[:, None] * V + o_v[None, :], (b_u[:, None] * b_v.to(tl.float32)).to(v_new.dtype.element_ty),
+             mask=m)
+
+
+def chunk_kronlstm_rowscale(v, u):
+    """`v_new = u * v` of shape `[B, T, H, V]` in v's dtype, bitwise what `chunk_kronlstm_fwd_h` stores."""
+    V = v.shape[-1]
+    R = u.numel()
+    v_new = torch.empty_like(v)
+    BV = triton.next_power_of_2(V)
+    BR = max(1, 4096 // BV)
+    chunk_kronlstm_fwd_kernel_rowscale[(triton.cdiv(R, BR),)](v, u, v_new, R, V=V, BR=BR, BV=BV, num_warps=4)
+    return v_new
 
 
 def chunk_kronlstm_fwd(q, k, v, beta, g, scale, initial_state, output_final_state, chunk_size,
@@ -721,7 +829,8 @@ def chunk_kronlstm_fwd(q, k, v, beta, g, scale, initial_state, output_final_stat
                        cu_seqlens=None, chunk_indices=None, chunk_offsets=None):
     """The forward on tensors padded to a multiple of `chunk_size`, or packed by `cu_seqlens`.
 
-    With `for_backward`, it also returns the intermediates `chunk_kronlstm_bwd` consumes.
+    With `for_backward`, it also returns what `chunk_kronlstm_bwd` keeps of them: `(gc, A_kk, A_qk, Tinv, bs, u, h)`.
+    The decayed keys and `u * v` are left out: the backward rebuilds them bitwise from `q`, `k`, `gc`, `v` and `u`.
     """
     C = chunk_size
     if cu_seqlens is not None:
@@ -732,8 +841,8 @@ def chunk_kronlstm_fwd(q, k, v, beta, g, scale, initial_state, output_final_stat
     # the log2 cumulative gate: the natural-log gate is scaled by 1 / ln 2 once, as GDN-2 does
     gc = chunk_local_cumsum(g, chunk_size=C, scale=RCP_LN2, cu_seqlens=cu_seqlens,
                             chunk_indices=chunk_indices)  # [B, T, H, K] fp32
-    A_qk, A_kk, Tinv, q_up, k_up, k_tail, bs, pay = chunk_kronlstm_fwd_intra(
-        q, k, v, gc, beta, target_gate, scale, beta_max_scaler, decouple_erase, C, need_q_up=for_backward,
+    A_qk, A_kk, Tinv, k_up, k_tail, bs, pay = chunk_kronlstm_fwd_intra(
+        q, k, v, gc, beta, target_gate, scale, beta_max_scaler, decouple_erase, C,
         cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
     h, v_new, u, ht = chunk_kronlstm_fwd_h(k_up, k_tail, v, gc, Tinv, bs, pay, initial_state, output_final_state, C,
                                            cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
@@ -743,4 +852,4 @@ def chunk_kronlstm_fwd(q, k, v, beta, g, scale, initial_state, output_final_stat
                            chunk_indices=chunk_indices)
     if not for_backward:
         return o, ht
-    return o, ht, (gc, A_kk, A_qk, Tinv, bs, u, h, v_new, q_up, k_up, k_tail)
+    return o, ht, (gc, A_kk, A_qk, Tinv, bs, u, h)
